@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Local configuration and secrets
+.env
+q3_deploy/.env
+
+# Local SQLite databases and WAL files
+*.db
+*.db-wal
+*.db-shm
+data/app.db
+
+# Local backups
+backups/
+q3_deploy/backups/

@@ -1,14 +1,149 @@
 """Securities account identity verification: API entry point.
 
-Keep the ASGI entry point importable as `app.main:app` from q1_api/.
-Organize application modules within this package. The repository README
-defines fixed paths and names in section 2.
+入口保持为 ``app.main:app``。路由只依赖 ``Storage`` 协议，不直接使用
+sqlite3；具体实现由 ``app.storage.get_storage`` 注入。
 """
-from fastapi import FastAPI
 
-app = FastAPI(title="Securities Account Identity Verification")
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Literal
+
+from fastapi import Depends, FastAPI, File, HTTPException, Query, UploadFile
+from pydantic import BaseModel
+
+from .state_machine import STATUSES, InvalidTransition
+from .storage import CaseNotFound, ReviewConflict, Storage, get_storage
+from .validation import CsvImportError, parse_csv
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    """启动时确保表结构存在。"""
+
+    get_storage().init()
+    yield
+
+
+app = FastAPI(
+    title="Securities Account Identity Verification",
+    lifespan=lifespan,
+)
+
+
+class ReviewRequest(BaseModel):
+    """审核请求体；stage/decision 的非法取值由 FastAPI 返回 422。"""
+
+    stage: Literal[1, 2]
+    decision: Literal["approve", "reject"]
 
 
 @app.get("/api/health")
-def health():
+def health() -> dict:
+    """存活检查，不依赖数据库。"""
+
     return {"status": "ok"}
+
+
+@app.post("/api/batches", status_code=201)
+async def create_batch(
+    file: UploadFile = File(...),
+    storage: Storage = Depends(get_storage),
+) -> dict:
+    """上传 CSV 并创建批次。
+
+    采用 multipart 上传；合法行创建 case，非法行进入 rejected 明细。
+    """
+
+    raw = await file.read()
+    try:
+        parsed = parse_csv(raw)
+    except CsvImportError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    source_filename = Path(file.filename or "upload.csv").name
+    return storage.create_batch(source_filename, parsed)
+
+
+@app.get("/api/batches/{batch_id}")
+def get_batch(
+    batch_id: str,
+    storage: Storage = Depends(get_storage),
+) -> dict:
+    """返回批次详情、导入摘要与各状态 case 数量。"""
+
+    batch = storage.get_batch(batch_id)
+    if batch is None:
+        raise HTTPException(status_code=404, detail="batch not found")
+    return batch
+
+
+@app.get("/api/batches/{batch_id}/cases")
+def list_cases(
+    batch_id: str,
+    status: str | None = Query(default=None),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    storage: Storage = Depends(get_storage),
+) -> dict:
+    """分页列出批次内 case，可按状态过滤。"""
+
+    if status and status not in STATUSES:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"unknown status {status!r}; expected one of: "
+                + ", ".join(STATUSES)
+            ),
+        )
+
+    result = storage.list_cases(batch_id, status or None, page, page_size)
+    if result is None:
+        raise HTTPException(status_code=404, detail="batch not found")
+
+    total, items = result
+    return {
+        "batch_id": batch_id,
+        "status": status or None,
+        "page": page,
+        "page_size": page_size,
+        "total": total,
+        "items": items,
+    }
+
+
+@app.get("/api/cases/{case_id}")
+def get_case(
+    case_id: str,
+    storage: Storage = Depends(get_storage),
+) -> dict:
+    """返回 case 详情及完整审核历史，便于后续系统整合。"""
+
+    case = storage.get_case_with_reviews(case_id)
+    if case is None:
+        raise HTTPException(status_code=404, detail="case not found")
+    return case
+
+
+@app.post("/api/cases/{case_id}/review")
+def review_case(
+    case_id: str,
+    payload: ReviewRequest,
+    storage: Storage = Depends(get_storage),
+) -> dict:
+    """执行 stage 1/2 审核；非法转移返回 409。"""
+
+    try:
+        case, review = storage.apply_review(
+            case_id, payload.stage, payload.decision
+        )
+    except CaseNotFound as exc:
+        raise HTTPException(status_code=404, detail="case not found") from exc
+    except InvalidTransition as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ReviewConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    return {"case": case, "review": review}

@@ -8,8 +8,11 @@
 | Background OCR processing | One in-process `asyncio` task per batch, started with `asyncio.create_task` after the `/process` request atomically claims `pending` cases as `processing`. A batch runs at most five cases concurrently. The API is designed for one uvicorn worker: startup resets orphaned `processing` cases to `pending`, a task exception/cancellation resets its batch, and calling `/process` when no task is active reclaims orphaned `processing` rows. No second service or external queue is introduced. |
 | Review state machine | All states and transitions live in `q1_api/app/state_machine.py`. `case_reviews` is an append-only audit table written in the same transaction as the status update. `stage1_rejected`, `stage2_rejected`, and `exported` are terminal. |
 | Delivery idempotency key | `sha256(batch_id + export_id + file_name + csv_sha256)`, computed once when the export is created and stored on the export. Retries reuse the key; different batches, export ids, filenames, or contents produce different keys. |
-| `case_ref` uniqueness | Unique within a batch, not globally. Global uniqueness was considered but rejected: it makes the same sample impossible to upload again and breaks the required repeatable Q3 smoke test. The alternative and its trade-off are recorded here because the README requires it. |
+| `case_ref` uniqueness | Unique within a batch, not globally. Global uniqueness was considered but rejected: it makes the same sample impossible to upload again and breaks the repeatable Q3 smoke test. The alternative and its trade-off are recorded here because the README requires it. |
 | CSV import | Multipart upload with the field `file`. Rows are validated individually; `badscan` references are accepted at import and fail later at OCR, as required by Q2. |
+| Deployment and readiness | Docker Compose runs `api`, `mock_ocr`, `mock_onboarding`, and `nginx`; SQLite lives in the named volume `api_data:/data`. `/api/ready` checks startup state and SQLite `SELECT 1`; startup initialization is retried and readiness can self-heal initialization failures. No MongoDB service is used. |
+| Backup and restore | `q3_deploy/scripts/backup.sh` uses the SQLite backup API inside the running API container, runs `PRAGMA quick_check`, and keeps seven timestamped files. Restore is a short stop/copy/start procedure with a pre-restore safety backup. |
+| Failure handling | Startup, seeding, shutdown, background OCR, export, and delivery have caught/logged failure paths. A global exception handler logs tracebacks and returns JSON 500. nginx converts upstream 502/504 into a JSON 503 and rejects uploads above 10 MB with 413. Compose uses healthchecks, `depends_on: condition: service_healthy`, `restart: unless-stopped`, and log rotation. |
 
 ## 2. Mock observations and retry configuration
 
@@ -43,6 +46,21 @@ The 500/hang rates are close enough to the configured 20%/10% for this small sam
 
 ## 3. Verification evidence
 
+### Container deployment and smoke test
+
+After deleting the named volume (`docker compose down -v`) and running `docker compose up --build -d` from `q3_deploy/`:
+
+| Check | Result |
+|---|---|
+| Service health | `api`, `mock_ocr`, `mock_onboarding`, and `nginx` all reported healthy |
+| Startup seed | `api` log: `seeded sample batch 5f424417-7629-4a67-bafa-fcfc6a1c3a7e: accepted=43 rejected=7` |
+| Readiness | `GET /api/ready` -> `{"status":"ready"}` |
+| nginx health | `GET /nginx-health` -> `ok` |
+| OCR routing | `GET /ocr/online` -> `{"online": true}`; `GET /ocr/debug/requests` -> recorded attempts |
+| OCR path preservation | `POST /ocr/parse` returned `TEST-ID-...`, `Test Applicant ...`, dates, and confidence |
+| Upload limit | 11 MB upload to `/api/batches` -> HTTP `413` from nginx |
+| Smoke test | Upload 43 accepted / 7 rejected; case approved at stages 1 and 2; export `5589d08e-688d-49d0-9d65-988644d62d8a`; delivery `DLV-0001`; key `3baf3fcf6a307beeb6862466cb627eba9d4a73b0d7f7d036ac738fe4a252c2b8`; final counts `ocr_done=34`, `ocr_failed=8`, `exported=1`; `smoke test passed` |
+
 ### OCR recovery
 
 A recovery run forced `OCR_HANG_RATE=1`, `OCR_HANG_SECONDS=1`, `OCR_FAIL_RATE=0`, `OCR_CONCURRENCY=5`, `OCR_MAX_ATTEMPTS=1`, and `OCR_TIMEOUT_SECONDS=5` so every readable image returned slowly and successfully while bad scans still returned 422.
@@ -53,8 +71,6 @@ A recovery run forced `OCR_HANG_RATE=1`, `OCR_HANG_SECONDS=1`, `OCR_FAIL_RATE=0`
 | Interrupted run | After 1.2s the worker was killed with SIGKILL. Database before kill: 5 `ocr_done`, 1 `ocr_failed`, **37 `processing`**. On restart the same database showed 5 `ocr_done`, 1 `ocr_failed`, **37 `pending`**. Reprocessing ended with 38 `ocr_done`, 5 `ocr_failed`. Elapsed 7.48s. |
 | `/debug/requests` | 48 attempts (`hang=43`, `unreadable=5`). The extra attempts are retries for cases interrupted mid-flight; successful cases were not reprocessed. |
 | Final comparison | The map of `case_ref -> (status, OCR fields, error, kind, attempts)` from the clean and recovered runs is **identical**. The recovered run did not lose or duplicate any case. |
-
-The interrupted run left cases in an intermediate state, the restart reset them to `pending`, and a second `/process` completed them with the same final fields and status as the clean run.
 
 ### Account-opening submission
 
@@ -69,15 +85,50 @@ A dedicated run used `ONBOARDING_LOST_RATE=1`, `ONBOARDING_LOST_SECONDS=120`, `O
 | File integrity | The downloaded CSV SHA-256 matched `content_sha256` on the export |
 | Second export | `409`, `no stage2_approved cases to export` |
 
-This demonstrates that the lost response after ingestion did not create a duplicate ingestion.
-
 ### Backup retention
 
-Not completed. Module 3, including `q3_deploy/scripts/backup.sh` and the required before/after file listing, has not been implemented.
+Nine consecutive `bash scripts/backup.sh` runs produced timestamped files. Run 9 started with seven files and ended with seven files; the oldest file (`app-20261126T120807727420Z.db`) was removed and the six previous files plus the new file were retained:
 
-## 4. AI-generated code requiring further review
+```text
+retained (7):
+  app-20261126T120807969604Z.db
+  app-20261126T120808217403Z.db
+  app-20261126T120808459628Z.db
+  app-20261126T120808704816Z.db
+  app-20261126T120808945158Z.db
+  app-20261126T120809184945Z.db
+  app-20261126T120809433532Z.db
+```
 
-The Q1/Q2 implementation and tests were generated with AI assistance (Claude Code) from the decisions confirmed during the session. They are not exempt from review. The highest-risk areas the candidate must be able to explain and inspect are:
+A later backup printed `backup: app-20261126T121144465649Z.db (quick_check=ok)`, and the live database also returned `ok` for `PRAGMA quick_check`.
+
+### Restore
+
+A marker batch (`8f51cf71-67f4-4ddd-b989-f049d3f19b28`) was created after the backup, then the API was stopped and restored from `app-20261126T120809433532Z.db`:
+
+```text
+marker batch is gone after restore (expected)
+smoke batch is present after restore
+api log: sample seeding skipped: database already has batches
+api log: API startup complete; readiness is available
+```
+
+`PRAGMA quick_check` on the restored database returned `ok`. The test demonstrates that the restore replaces live data with the selected backup rather than leaving the marker behind.
+
+### Failure fallback evidence
+
+| Scenario | Observed result |
+|---|---|
+| OCR downstream stopped | `POST /api/batches/{id}/process` continued; case `Q3-FAIL-1` became `ocr_failed` with `kind=network`, `attempts=3`, error `OCR request failed: ConnectError: ...`; API stayed ready. After `mock_ocr` restarted, `retry-ocr` + `process` made the case `ocr_done`. |
+| Account-opening downstream stopped | Export returned `201` with `delivery.status=delivery_failed`; API stayed ready. After `mock_onboarding` restarted, `POST /api/exports/{id}/deliver` delivered the same export with its original key. |
+| Invalid OCR configuration | `OCR_CONCURRENCY=0` made `/process` return JSON `500`; the batch stayed `pending=1`, `processing=0`; API stayed ready. |
+| nginx upstream OCR delay | A forced OCR hang returned HTTP `504` through nginx in `15.02s`, matching the configured 15-second read timeout. |
+| nginx upstream down | With `mock_ocr` stopped, `/ocr/online` returned HTTP `503` with `application/json` body `{"detail":"upstream unavailable"}`. |
+| Backup integrity | `backup.sh` runs `PRAGMA quick_check` on every new backup and removes an invalid target before retention. |
+
+## 4. AI-generated code disclosure and review record
+
+The Q1/Q2/Q3 implementation, tests, deployment files, and scripts were generated with AI assistance (Claude Code) from the decisions confirmed during the session. The candidate manually reviewed the submission once after the automated checks; the review found no blocking issues. The code remains AI-assisted, and the candidate must still be able to explain and inspect the highest-risk areas:
 
 | Area | Files | Review focus |
 |---|---|---|
@@ -86,33 +137,45 @@ The Q1/Q2 implementation and tests were generated with AI assistance (Claude Cod
 | Export and idempotent delivery | `q1_api/app/export_service.py` | File-before-DB ordering, conflict handling, key derivation, retry loop |
 | Validation rules | `q1_api/app/validation.py` | Required fields, date rules, duplicate handling, physical row numbers |
 | State transitions | `q1_api/app/state_machine.py` | Transition table completeness and 409 reasons |
-| Integration tests | `q1_api/tests/test_q2_*.py` | Real subprocess fixtures, forced failure rates, timeout-based tests |
+| Startup seed and readiness | `q1_api/app/seed.py`, `q1_api/app/main.py` | Seed idempotence, readiness self-heal, global exception handler |
+| Deployment | `q3_deploy/Dockerfile`, `docker-compose.yml`, `nginx.conf` | Healthchecks, dependency order, path preservation, body/timeout limits |
+| Operations scripts | `q3_deploy/scripts/backup.sh`, `smoke_test.sh`, `RUNBOOK.md` | SQLite backup API, retention, restore procedure, smoke retry logic |
+| Integration tests | `q1_api/tests/test_q2_*.py`, `test_q3_ops.py` | Real subprocess fixtures, forced failure rates, timeout-based tests |
 
-No AI-generated code has been reviewed by a human beyond these tests; the candidate must review it before submission.
+The candidate's manual review covered the Q1–Q3 implementation, tests, and deployment files after the automated checks. No blocking issues were found. The code remains AI-assisted; any future changes should be reviewed and explained in the same way.
 
 ## 5. Incomplete work and known failures
 
 ### Not implemented
 
-- Module 3: API Dockerfile, Compose services, nginx routing/timeouts, readiness checks, backup script, smoke test, and RUNBOOK.
 - Optional task: neither the external partner API nor GitHub Actions CI has been chosen or implemented.
-- `TOOLS.md` and `AI_LOG.md` are still templates. They must be completed before submission.
-- Backup retention evidence is missing until Module 3 is implemented.
+- There is no scheduled backup job; `backup.sh` is manual.
+- There is no automatic restore or automatic failover to a secondary database/upstream.
 
-### Known limitations and known failures
+`TOOLS.md` and `AI_LOG.md` have been completed with the tool usage and interaction records.
 
-- **Single worker only.** Startup/orphan recovery assumes one uvicorn process. Multiple workers could reset another worker's in-flight `processing` cases.
-- **Synchronous export delivery.** The export request can wait up to about 16.5 seconds for delivery retries; there is no background delivery queue.
-- **Pending retries need another process call.** If a case is reset by `retry-ocr` while a batch task is active, it waits until the next `/process` call.
-- **No staff authentication or rate limiting.** The Q1/Q2 staff API is unauthenticated; the optional external API was not implemented.
-- **No corrected-image update endpoint.** `unreadable` cases require a corrected scan and re-import as a new batch.
-- **Export files are local.** `EXPORT_DIR` is a local directory; Q3 persistent storage is not configured yet.
-- **Measurement is a single seeded run.** The observed OCR rates are not a statistically robust estimate; the mock's configured rates and observed rates differ.
-- **No known Q1/Q2 functional test failures.** The suite is green: 40 tests pass. The only output is a local `pytest-asyncio` configuration warning and a Starlette/httpx deprecation warning; neither fails a test.
+### Fallback coverage and residual gaps
+
+| Layer | Fallback in place | Residual gap |
+|---|---|---|
+| nginx | 10 MB body limit with 413; 60s API / 15s OCR read timeouts; upstream 502/504 -> JSON 503; `/nginx-health`; `restart: unless-stopped` | Single upstream, no secondary failover; nginx config errors can only be fixed by redeploy |
+| Compose | Healthchecks; `depends_on: condition: service_healthy`; restart on exit; log rotation | Compose does not restart an unhealthy-but-running container; an operator or external supervisor is needed |
+| API process | Global exception handler; startup init retries; `/api/ready` 503 and one-shot readiness self-heal; seed/shutdown guarded | A persistent DB outage keeps the process alive but unready until the DB recovers or an operator intervenes |
+| SQLite | WAL; `busy_timeout`; transactional writes; backups run `quick_check` | Disk-full and corruption are not auto-repaired; restore from backup is the recovery path. Readiness uses `SELECT 1`, which does not prove writes will succeed |
+| Seed | Missing/invalid sample is logged and API continues | A failed seed leaves the database empty; no retry loop beyond readiness self-heal |
+| OCR | 3 attempts with backoff; terminal/failure reasons stored; retry endpoint; orphan/startup reset; task `finally` resets processing; warnings logged | Single worker only; no distributed queue |
+| Export/delivery | File/DB cleanup; same-key delivery retries; `delivery_failed` + manual `/deliver`; receipt recorded; errors logged | Delivery is synchronous (request may wait about 16.5s); a lost export file cannot be regenerated from the API today |
+| Backup/restore | `trap ERR`; partial backup removal; `quick_check`; retain 7; pre-restore safety backup documented | Manual procedure; no scheduling or automatic verification of restoration |
+| Smoke test | `trap ERR`; bounded OCR/delivery retries; non-zero exit on failure | Failure does not roll back created data or the export |
+
+### Known failures
+
+- No known Q1/Q2/Q3 functional test failures. `python -m pytest q1_api/` reports **45 passed**. The only output is a local `pytest-asyncio` configuration warning and a Starlette/httpx deprecation warning; neither fails a test.
+- Docker verification used a local Docker Desktop daemon. A clean named-volume start, smoke test, backup retention, restore, and the failure scenarios above were executed successfully.
 
 ### Next steps with one additional day
 
-1. Implement Module 3 end to end: Dockerfile, Compose health checks and startup order, nginx path/body/timeout configuration, SQLite backup with seven-file retention, smoke test, and RUNBOOK.
-2. Choose and implement one optional task, preferably CI that runs pytest and `docker compose build`.
-3. Complete `TOOLS.md` and `AI_LOG.md`, then run the clean-checkout verification commands and record the outputs.
-4. Consider moving delivery retries to a background task and adding multi-worker-safe leases if the service is expected to scale horizontally.
+1. Choose and implement one optional task, preferably CI that runs pytest and `docker compose build`.
+2. Add authentication/rate limiting for the staff API and, if chosen, the external partner API.
+3. Move delivery retries to a background task and add multi-worker-safe leases if horizontal scaling is required.
+4. Add scheduled backups, backup verification alerts, and a tested runbook for disk-full/corrupt-database recovery.

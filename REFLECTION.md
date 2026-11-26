@@ -61,6 +61,17 @@ After deleting the named volume (`docker compose down -v`) and running `docker c
 | Upload limit | 11 MB upload to `/api/batches` -> HTTP `413` from nginx |
 | Smoke test | Upload 43 accepted / 7 rejected; case approved at stages 1 and 2; export `5589d08e-688d-49d0-9d65-988644d62d8a`; delivery `DLV-0001`; key `3baf3fcf6a307beeb6862466cb627eba9d4a73b0d7f7d036ac738fe4a252c2b8`; final counts `ocr_done=34`, `ocr_failed=8`, `exported=1`; `smoke test passed` |
 
+### Optional CI workflow
+
+The optional task is implemented as `.github/workflows/ci.yml`. It runs on `push`, `pull_request`, and manual dispatch:
+
+| Job | Steps |
+|---|---|
+| `tests` | Checkout, Python 3.12, install `requirements.txt`, `python -m pytest q1_api/ -q` |
+| `compose-build` | Checkout, `cp .env.example .env` in `q3_deploy/`, `docker compose config -q`, `docker compose build` |
+
+Local equivalent verification: the workflow YAML parsed, `python -m pytest q1_api/` passed 45 tests, `docker compose config -q` passed, and `docker compose build` built all three images. The actual GitHub Actions run is pending the first push of the final commit.
+
 ### OCR recovery
 
 A recovery run forced `OCR_HANG_RATE=1`, `OCR_HANG_SECONDS=1`, `OCR_FAIL_RATE=0`, `OCR_CONCURRENCY=5`, `OCR_MAX_ATTEMPTS=1`, and `OCR_TIMEOUT_SECONDS=5` so every readable image returned slowly and successfully while bad scans still returned 422.
@@ -141,6 +152,7 @@ The Q1/Q2/Q3 implementation, tests, deployment files, and scripts were generated
 | Deployment | `q3_deploy/Dockerfile`, `docker-compose.yml`, `nginx.conf` | Healthchecks, dependency order, path preservation, body/timeout limits |
 | Operations scripts | `q3_deploy/scripts/backup.sh`, `smoke_test.sh`, `RUNBOOK.md` | SQLite backup API, retention, restore procedure, smoke retry logic |
 | Integration tests | `q1_api/tests/test_q2_*.py`, `test_q3_ops.py` | Real subprocess fixtures, forced failure rates, timeout-based tests |
+| Optional CI workflow | `.github/workflows/ci.yml` | Python version, test command, `.env` preparation, Compose build context |
 
 The candidate's manual review covered the Q1–Q3 implementation, tests, and deployment files after the automated checks. No blocking issues were found. The code remains AI-assisted; any future changes should be reviewed and explained in the same way.
 
@@ -148,7 +160,7 @@ The candidate's manual review covered the Q1–Q3 implementation, tests, and dep
 
 ### Not implemented
 
-- Optional task: neither the external partner API nor GitHub Actions CI has been chosen or implemented.
+- Optional task: the external partner API was not chosen. The CI optional task is implemented in `.github/workflows/ci.yml`.
 - There is no scheduled backup job; `backup.sh` is manual.
 - There is no automatic restore or automatic failover to a secondary database/upstream.
 
@@ -172,10 +184,11 @@ The candidate's manual review covered the Q1–Q3 implementation, tests, and dep
 
 - No known Q1/Q2/Q3 functional test failures. `python -m pytest q1_api/` reports **45 passed**. The only output is a local `pytest-asyncio` configuration warning and a Starlette/httpx deprecation warning; neither fails a test.
 - Docker verification used a local Docker Desktop daemon. A clean named-volume start, smoke test, backup retention, restore, and the failure scenarios above were executed successfully.
+- The GitHub Actions workflow has been replicated locally but has not run on GitHub yet; the first push of the final commit must confirm it is green.
 
 ### Next steps with one additional day
 
-1. Choose and implement one optional task, preferably CI that runs pytest and `docker compose build`.
+1. Push the repository and confirm the GitHub Actions workflow is green for the final commit.
 2. Add authentication/rate limiting for the staff API and, if chosen, the external partner API.
 3. Move delivery retries to a background task and add multi-worker-safe leases if horizontal scaling is required.
 4. Add scheduled backups, backup verification alerts, and a tested runbook for disk-full/corrupt-database recovery.

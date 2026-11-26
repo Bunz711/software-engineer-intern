@@ -71,3 +71,23 @@
 - Rejected direct mock-port exposure and added exact nginx diagnostic routes instead.
 - Added readiness self-heal, nginx JSON error fallback, backup `quick_check`, and pre-restore safety backup after the failure-fallback review.
 - Commit messages use the candidate's requested identity and contain no tool attribution; the AI usage disclosure lives in this document and `REFLECTION.md`.
+
+## Interaction 4: Optional CI workflow
+
+| Field | Description |
+|---|---|
+| Tool or model | Claude Code (AI coding agent) |
+| Prompt or record | "option可以做一个ci"; implement the GitHub Actions optional task. |
+| Affected files | `.github/workflows/ci.yml`, `REFLECTION.md`, `TOOLS.md`, `AI_LOG.md` |
+
+### Adopted output
+
+- A `tests` job on Python 3.12 installs `requirements.txt` and runs `python -m pytest q1_api/ -q`.
+- A `compose-build` job copies `.env.example` to `.env`, validates `docker compose config -q`, and runs `docker compose build`.
+- Workflow triggers on `push`, `pull_request`, and manual dispatch.
+
+### Changes and rejected output
+
+- Kept the optional CI task to the README-required tests and `docker compose build`; did not add a full Compose smoke run to CI because mock ports and probabilistic failures would make the workflow slower and less deterministic.
+- Chose CI instead of the external partner API optional task.
+- The workflow was validated locally (YAML parse, 45 tests, Compose config, image build); the actual GitHub Actions run requires the first push.

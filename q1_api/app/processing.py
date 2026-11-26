@@ -36,6 +36,9 @@ class BatchProcessor:
         if self.is_active(batch_id):
             return False
 
+        # 先校验配置，避免在配置错误时把 case 标记为 processing 后又无法处理。
+        get_ocr_settings()
+
         cases = storage.prepare_batch_processing(batch_id)
         if not cases:
             return False
@@ -61,15 +64,15 @@ class BatchProcessor:
         cases: list[dict],
         storage: Storage,
     ) -> None:
-        settings = get_ocr_settings()
-        client = OcrClient(settings.url, settings.timeout_seconds)
-        semaphore = asyncio.Semaphore(settings.concurrency)
-
-        async def process_one(case: dict) -> None:
-            async with semaphore:
-                await self._process_case(case, client, storage, settings)
-
         try:
+            settings = get_ocr_settings()
+            client = OcrClient(settings.url, settings.timeout_seconds)
+            semaphore = asyncio.Semaphore(settings.concurrency)
+
+            async def process_one(case: dict) -> None:
+                async with semaphore:
+                    await self._process_case(case, client, storage, settings)
+
             results = await asyncio.gather(
                 *(process_one(case) for case in cases),
                 return_exceptions=True,
@@ -77,6 +80,10 @@ class BatchProcessor:
             for result in results:
                 if isinstance(result, Exception):
                     logger.error("OCR case processing failed", exc_info=result)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("batch OCR task failed for %s", batch_id)
         finally:
             # 正常完成时没有 processing；异常/取消时回收残留，避免永久卡住。
             try:
@@ -135,6 +142,13 @@ class BatchProcessor:
             last_failure = OcrFailure(
                 "internal", "OCR failed without a recorded reason", retryable=False
             )
+        logger.warning(
+            "OCR failed for %s (kind=%s, attempts=%d): %s",
+            ocr_case_id,
+            last_failure.kind,
+            attempts,
+            last_failure.reason,
+        )
         storage.mark_ocr_failed(
             case_id,
             last_failure.kind,

@@ -5,16 +5,17 @@ __pycache__/
 .venv/
 venv/
 
+# macOS
+.DS_Store
+
 # Local configuration and secrets
 .env
-q3_deploy/.env
 
 # Local SQLite databases and WAL files
 *.db
 *.db-wal
 *.db-shm
-data/app.db
 
-# Local backups
+# Local exports and backups
+data/exports/
 backups/
-q3_deploy/backups/

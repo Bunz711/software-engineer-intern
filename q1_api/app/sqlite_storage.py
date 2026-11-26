@@ -175,6 +175,20 @@ class SqliteStorage:
             _ensure_columns(connection, "cases", _CASE_COLUMN_MIGRATIONS)
             connection.commit()
 
+    def ping(self) -> None:
+        """执行一次最小查询，用于 readiness。"""
+
+        with self._connect() as connection:
+            connection.execute("SELECT 1").fetchone()
+
+    def has_any_batch(self) -> bool:
+        """是否已经存在至少一个批次。"""
+
+        with self._connect() as connection:
+            return connection.execute(
+                "SELECT 1 FROM batches LIMIT 1"
+            ).fetchone() is not None
+
     def create_batch(self, source_filename: str, parsed: ValidationResult) -> dict:
         """写入批次与合法 case。"""
 

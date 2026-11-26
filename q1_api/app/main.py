@@ -2,17 +2,23 @@
 
 入口保持为 ``app.main:app``。路由只依赖 ``Storage`` 协议，不直接使用
 sqlite3；具体实现由 ``app.storage.get_storage`` 注入。
+
+启动、播种、后台任务和导出交付的失败都会记录日志，并尽量保持进程存活；
+``/api/ready`` 在数据库不可用时返回 503，而不是让整个 API 崩溃。
 """
 
 from __future__ import annotations
 
+import logging
+import threading
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
 
-from fastapi import Depends, FastAPI, File, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 
 from .export_service import (
@@ -22,6 +28,7 @@ from .export_service import (
     NoApprovedCases,
 )
 from .processing import processor
+from .seed import seed_sample_if_configured
 from .settings import get_export_dir, get_onboarding_settings
 from .state_machine import STATUSES, InvalidTransition
 from .storage import (
@@ -35,24 +42,94 @@ from .storage import (
 )
 from .validation import CsvImportError, parse_csv
 
+logger = logging.getLogger(__name__)
+
+
+def _initialize_storage(storage: Storage, attempts: int) -> bool:
+    """初始化数据库、回收 processing 并播种；失败只记录，不抛到进程外。"""
+
+    initialized = False
+    for attempt in range(1, attempts + 1):
+        try:
+            storage.init()
+            initialized = True
+            break
+        except Exception:
+            logger.exception(
+                "database initialization failed (attempt %d/%d)",
+                attempt,
+                attempts,
+            )
+            if attempt < attempts:
+                time.sleep(0.5)
+
+    if not initialized:
+        return False
+
+    try:
+        storage.reset_processing(None)
+    except Exception:
+        logger.exception("failed to reset orphaned processing cases")
+
+    try:
+        seed_sample_if_configured(storage)
+    except Exception:  # seed 内部已兜底，这里防止未来改动漏掉
+        logger.exception("unexpected error while seeding sample data")
+
+    return True
+
 
 @asynccontextmanager
-async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-    """启动时迁移并回收上次异常退出的 processing case。"""
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    """初始化数据库、回收 processing、播种，并保证失败不阻止进程启动。"""
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
+    app.state.startup_ready = False
+    app.state.startup_lock = threading.Lock()
 
     storage = get_storage()
-    storage.init()
-    storage.reset_processing(None)
+    app.state.startup_ready = _initialize_storage(storage, attempts=3)
+    if app.state.startup_ready:
+        logger.info("API startup complete; readiness is available")
+    else:
+        logger.error(
+            "API started without database initialization; /api/ready will return 503"
+        )
+
     try:
         yield
     finally:
-        await processor.shutdown()
+        try:
+            await processor.shutdown()
+        except Exception:
+            logger.exception("failed to shut down batch processor")
 
 
 app = FastAPI(
     title="Securities Account Identity Verification",
     lifespan=lifespan,
 )
+app.state.startup_ready = False
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(
+    request: Request, exc: Exception
+) -> JSONResponse:
+    """兜底未捕获异常：记录 traceback，返回 JSON 500，不让错误冒到进程外。"""
+
+    logger.error(
+        "unhandled exception while handling %s %s",
+        request.method,
+        request.url.path,
+        exc_info=(type(exc), exc, exc.__traceback__),
+    )
+    return JSONResponse(
+        status_code=500, content={"detail": "internal server error"}
+    )
 
 
 class ReviewRequest(BaseModel):
@@ -67,6 +144,49 @@ def health() -> dict:
     """存活检查，不依赖数据库。"""
 
     return {"status": "ok"}
+
+
+@app.get("/api/ready")
+def readiness(
+    request: Request,
+    storage: Storage = Depends(get_storage),
+) -> dict:
+    """就绪检查：启动初始化成功且数据库可达才返回 200。
+
+    如果启动时 DB 初始化失败，这里会尝试一次自愈；成功则恢复 ready，
+    失败仍返回 503，不抛出到进程外。
+    """
+
+    if not getattr(request.app.state, "startup_ready", False):
+        lock = getattr(request.app.state, "startup_lock", None)
+        if lock is None:
+            raise HTTPException(
+                status_code=503, detail="database is not initialized"
+            )
+        with lock:
+            if not request.app.state.startup_ready:
+                request.app.state.startup_ready = _initialize_storage(
+                    storage, attempts=1
+                )
+                if request.app.state.startup_ready:
+                    logger.info("readiness self-healed: database initialized")
+                else:
+                    raise HTTPException(
+                        status_code=503,
+                        detail="database is not initialized",
+                    )
+
+    try:
+        storage.ping()
+    except Exception as exc:
+        logger.error(
+            "readiness check failed",
+            exc_info=(type(exc), exc, exc.__traceback__),
+        )
+        raise HTTPException(
+            status_code=503, detail="database unavailable"
+        ) from exc
+    return {"status": "ready"}
 
 
 @app.post("/api/batches", status_code=201)

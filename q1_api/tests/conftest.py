@@ -28,7 +28,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 @pytest.fixture()
 def client(tmp_path, monkeypatch):
     monkeypatch.setenv("DATABASE_PATH", str(tmp_path / "test.db"))
-    with TestClient(app) as test_client:
+    # 让全局异常处理器返回 JSON 500，而不是让 TestClient 把异常重新抛出。
+    with TestClient(app, raise_server_exceptions=False) as test_client:
         yield test_client
 
 

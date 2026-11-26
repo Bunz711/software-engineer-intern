@@ -11,6 +11,7 @@ import asyncio
 import csv
 import hashlib
 import io
+import logging
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,6 +19,8 @@ from pathlib import Path
 from .onboarding_client import OnboardingClient, OnboardingFailure
 from .settings import OnboardingSettings
 from .storage import BatchNotFound, Storage
+
+logger = logging.getLogger(__name__)
 
 EXPORT_COLUMNS = (
     "case_id",
@@ -82,9 +85,13 @@ class ExportService:
             f"{batch_id}:{export_id}:{file_name}:{content_sha256}".encode()
         ).hexdigest()
 
-        self.export_dir.mkdir(parents=True, exist_ok=True)
         file_path = self.export_dir / file_name
-        file_path.write_bytes(content)
+        try:
+            self.export_dir.mkdir(parents=True, exist_ok=True)
+            file_path.write_bytes(content)
+        except Exception:
+            logger.exception("failed to write export file %s", file_path)
+            raise
 
         export_meta = {
             "id": export_id,
@@ -99,6 +106,9 @@ class ExportService:
                 batch_id, [case["id"] for case in cases], export_meta
             )
         except Exception:
+            logger.exception(
+                "failed to commit export %s; removing %s", export_id, file_path
+            )
             file_path.unlink(missing_ok=True)
             raise
 
@@ -115,8 +125,13 @@ class ExportService:
 
         file_path = self.export_dir / export["file_name"]
         if not file_path.is_file():
+            logger.error("export file is missing for %s: %s", export_id, file_path)
             raise ExportFileMissing(str(file_path))
-        content = file_path.read_bytes()
+        try:
+            content = file_path.read_bytes()
+        except Exception:
+            logger.exception("failed to read export file %s", file_path)
+            raise
         return await self._deliver(export, content)
 
     async def _deliver(self, export: dict, content: bytes) -> dict:
@@ -154,6 +169,11 @@ class ExportService:
                 )
                 break
             else:
+                logger.info(
+                    "export %s delivered after %d attempt(s)",
+                    export["id"],
+                    attempts,
+                )
                 updated = self.storage.update_export_delivery(
                     export["id"],
                     "delivered",
@@ -170,6 +190,12 @@ class ExportService:
                 "onboarding failed without a recorded reason",
                 retryable=False,
             )
+        logger.error(
+            "export %s delivery failed after %d attempt(s): %s",
+            export["id"],
+            attempts,
+            last_failure.reason,
+        )
         updated = self.storage.update_export_delivery(
             export["id"],
             "delivery_failed",

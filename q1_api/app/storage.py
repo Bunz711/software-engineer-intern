@@ -41,6 +41,12 @@ class Storage(Protocol):
     def create_batch(self, source_filename: str, parsed: "ValidationResult") -> dict:
         """原子地创建批次及其合法 case，返回批次详情。"""
 
+    def ping(self) -> None:
+        """检查数据库是否可达；不可达时抛出异常。"""
+
+    def has_any_batch(self) -> bool:
+        """是否已经存在至少一个批次，用于启动播种判断。"""
+
     def get_batch(self, batch_id: str) -> dict | None:
         """返回批次详情与各状态计数；不存在时返回 None。"""
 

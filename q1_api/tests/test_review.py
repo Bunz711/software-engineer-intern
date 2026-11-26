@@ -89,6 +89,7 @@ def test_rejection_is_terminal_at_both_stages(
     ("status", "stage", "decision", "needle"),
     [
         ("pending", 2, "approve", "stage 2 review requires stage1_approved"),
+        ("processing", 1, "approve", "currently being processed"),
         ("ocr_done", 2, "approve", "stage 2 review requires stage1_approved"),
         ("ocr_failed", 1, "approve", "OCR failed"),
         ("stage1_rejected", 1, "approve", "terminal"),

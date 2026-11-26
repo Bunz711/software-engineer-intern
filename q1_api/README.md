@@ -65,9 +65,17 @@ pending -> ocr_failed
 | `POST` | `/api/batches` | Multipart CSV import |
 | `GET` | `/api/batches/{id}` | Batch summary and per-status counts |
 | `GET` | `/api/batches/{id}/cases` | Paginated case list; `status`, `page`, `page_size` |
-| `GET` | `/api/cases/{id}` | Case detail plus review history |
+| `POST` | `/api/batches/{id}/process` | Start background OCR for pending cases |
+| `POST` | `/api/batches/{id}/export` | Export stage 2 approvals and deliver |
+| `GET` | `/api/cases/{id}` | Case detail plus OCR fields and review history |
 | `POST` | `/api/cases/{id}/review` | Stage 1/2 approve or reject |
+| `POST` | `/api/cases/{id}/retry-ocr` | Reset retryable OCR failures to pending |
+| `GET` | `/api/exports/{id}` | Export metadata and delivery receipt |
+| `GET` | `/api/exports/{id}/file` | Download the export CSV |
+| `POST` | `/api/exports/{id}/deliver` | Retry delivery with the same idempotency key |
 | `GET` | `/api/health` | Liveness |
+
+Module 2 configuration, background-processing behavior, and export semantics are documented in [`q2_integration/README.md`](../q2_integration/README.md).
 
 ### Test seam
 

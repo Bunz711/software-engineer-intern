@@ -39,6 +39,7 @@ def test_sample_csv_counts_and_rejection_reasons(upload):
 
     assert body["case_counts"]["pending"] == 43
     for status in (
+        "processing",
         "ocr_done",
         "stage1_approved",
         "stage1_rejected",

@@ -10,6 +10,7 @@ from typing import Final
 # 所有 case 状态。顺序仅用于批次计数展示，不参与转移判断。
 STATUSES: Final[tuple[str, ...]] = (
     "pending",
+    "processing",
     "ocr_done",
     "stage1_approved",
     "stage1_rejected",
@@ -60,6 +61,8 @@ def _explain_invalid_transition(current_status: str, stage: int, decision: str) 
 
     if current_status == "ocr_failed":
         return "case OCR failed; OCR must succeed before review"
+    if current_status == "processing":
+        return "case is currently being processed by OCR; wait for completion"
     if current_status == "stage1_rejected":
         return "case was rejected at stage 1 and is terminal"
     if current_status == "stage2_rejected":

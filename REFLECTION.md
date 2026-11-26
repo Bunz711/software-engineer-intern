@@ -70,7 +70,21 @@ The optional task is implemented as `.github/workflows/ci.yml`. It runs on `push
 | `tests` | Checkout, Python 3.12, install `requirements.txt`, `python -m pytest q1_api/ -q` |
 | `compose-build` | Checkout, `cp .env.example .env` in `q3_deploy/`, `docker compose config -q`, `docker compose build` |
 
-Local equivalent verification: the workflow YAML parsed, `python -m pytest q1_api/` passed 45 tests, `docker compose config -q` passed, and `docker compose build` built all three images. The actual GitHub Actions run is pending the first push of the final commit.
+Local equivalent verification: the workflow YAML parsed, `python -m pytest q1_api/` passed 45 tests, `docker compose config -q` passed, and `docker compose build` built all three images.
+
+### Clean clone verification
+
+A local clone of commit `990d1e7` (the last application/CI code commit; the subsequent docs commit does not change application code) was verified independently:
+
+| Check | Result |
+|---|---|
+| Clone HEAD and status | `990d1e7`; `git status` clean |
+| Tests in clone | `python -m pytest q1_api/` -> 45 passed |
+| Startup | `cp .env.example .env`; `docker compose up --build -d` -> `api`, `mock_ocr`, `mock_onboarding`, `nginx` healthy |
+| Seed | `seeded sample batch 1b786fee-3c50-4d36-822a-cab450d343c6`: accepted=43 rejected=7 |
+| Readiness | `GET /api/ready` -> `{"status":"ready"}` |
+| Smoke test | Batch `bb81547d-1e02-4ab2-8f72-b9a0e1b64c63`; export `26d4705c-db68-41f7-a4c1-e479fd303b42`; delivery `DLV-0001`; key `c05da8931202a05a12995672eef0c864428b44505eaa1875dfc3261507e212ce`; `smoke test passed` |
+| Clone status after run | Clean (only ignored `.env`/cache files) |
 
 ### OCR recovery
 
@@ -184,7 +198,7 @@ The candidate's manual review covered the Q1–Q3 implementation, tests, and dep
 
 - No known Q1/Q2/Q3 functional test failures. `python -m pytest q1_api/` reports **45 passed**. The only output is a local `pytest-asyncio` configuration warning and a Starlette/httpx deprecation warning; neither fails a test.
 - Docker verification used a local Docker Desktop daemon. A clean named-volume start, smoke test, backup retention, restore, and the failure scenarios above were executed successfully.
-- The GitHub Actions workflow has been replicated locally but has not run on GitHub yet; the first push of the final commit must confirm it is green.
+- A separate local clone of the current code commit passed pytest, Compose startup, seeding, readiness, and the smoke test; see the clean clone verification above.
 
 ### Next steps with one additional day
 

@@ -90,4 +90,4 @@
 
 - Kept the optional CI task to the README-required tests and `docker compose build`; did not add a full Compose smoke run to CI because mock ports and probabilistic failures would make the workflow slower and less deterministic.
 - Chose CI instead of the external partner API optional task.
-- The workflow was validated locally (YAML parse, 45 tests, Compose config, image build); the actual GitHub Actions run requires the first push.
+- The workflow was validated locally (YAML parse, 45 tests, Compose config, image build).
